@@ -1,0 +1,261 @@
+// ============================================================
+//  CABINE DE MISE EN SÉCURITÉ — MODE TEST (sans GSM)
+//  + Écran LCD I2C 16x2 (white on blue)
+//  Le GSM est simulé : les SMS s'affichent dans le moniteur série
+//  Pour passer en mode GSM réel, chercher les commentaires "// GSM REEL"
+// ============================================================
+
+#include <Servo.h>
+#include <Wire.h>
+#include "rgb_lcd.h"
+rgb_lcd lcd;
+
+// ---------- PINS ----------
+#define PIN_PIR          8   // Capteur PIR
+#define PIN_BTN_ALERTE   3   // Bouton 1 : SMS + LED
+#define PIN_BTN_VERROU   4   // Bouton 2 : verrou / déverrou (x5)
+#define PIN_SERVO        9   // Servo moteur
+#define PIN_LED          7   // LED alerte
+
+// ---------- GSM (simulé) ----------
+#define PHONE_NUMBER "0638748235"
+#define MESSAGE      "ALERTE : aide requise dans la cabine !"
+
+// ---------- SERVO ----------
+Servo portServo;
+#define ANGLE_OUVERT  0
+#define ANGLE_FERME   110
+
+// ---------- TIMING ----------
+#define DELAI_AUTO_OUVERTURE  15000UL
+#define DELAI_LED             15000UL   // LED allumée 15 secondes
+#define DEBOUNCE_MS           50
+
+// ---------- VERROU ----------
+#define NB_APPUIS_OUVERTURE  5
+#define FENETRE_COMPTEUR     3000UL
+
+// ---------- ÉTAT ----------
+bool porteVerrouillee        = false;
+bool porteEstFermee          = false;
+unsigned long tempsFermeture = 0;
+
+int  compteurVerrou               = 0;
+unsigned long dernierAppuiVerrou  = 0;
+unsigned long dernierAppuiAlerte  = 0;
+bool etatBtnAlerte_prec           = HIGH;
+bool etatBtnVerrou_prec           = HIGH;
+
+// ---------- LED ----------
+bool ledAllumee              = false;
+unsigned long tempsAllumageLED = 0;
+
+// ---------- LCD refresh ----------
+unsigned long dernierRefreshLCD = 0;
+#define DELAI_REFRESH_LCD 1000UL   // mise à jour du compte à rebours toutes les 1 s
+
+// ============================================================
+//  HELPERS LCD
+// ============================================================
+
+// Efface une ligne et affiche le texte (centré sur 16 chars)
+void lcdLigne(uint8_t ligne, const char* texte) {
+  lcd.setCursor(0, ligne);
+  lcd.print("                "); // efface la ligne
+  uint8_t len = strlen(texte);
+  uint8_t offset = (len < 16) ? (16 - len) / 2 : 0;
+  lcd.setCursor(offset, ligne);
+  lcd.print(texte);
+}
+
+void lcdLigne(uint8_t ligne, String texte) {
+  lcdLigne(ligne, texte.c_str());
+}
+
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(PIN_PIR,        INPUT);
+  pinMode(PIN_BTN_ALERTE, INPUT_PULLUP);
+  pinMode(PIN_BTN_VERROU, INPUT_PULLUP);
+  pinMode(PIN_LED,        OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+
+  portServo.attach(PIN_SERVO);
+
+  // -- Init LCD --
+  lcd.begin(16,2);
+  delay(1500);
+
+  ouvrirPorte();
+
+  Serial.println("=== Cabine sécurité prête ===");
+
+  // -- GSM REEL : décommenter ces lignes quand le shield est branché --
+  // while (!sim808.init()) {
+  //   delay(1000);
+  //   Serial.println("SIM808 init error");
+  // }
+  // Serial.println("SIM808 init success");
+}
+
+// ============================================================
+void loop() {
+  unsigned long maintenant = millis();
+
+  // ── 1. Lecture PIR physique ──────────────────────────────
+  if (digitalRead(PIN_PIR) == HIGH && !porteEstFermee) {
+    fermerPorte();
+    tempsFermeture = maintenant;
+    Serial.println("PIR : présence détectée → porte fermée");
+  }
+
+  // ── 2. Ré-ouverture auto après 15 s ─────────────────────
+  if (porteEstFermee && !porteVerrouillee) {
+    if (maintenant - tempsFermeture >= DELAI_AUTO_OUVERTURE) {
+      ouvrirPorte();
+      Serial.println("15 s écoulées → porte réouverte automatiquement");
+    } else {
+      // Affiche le compte à rebours sur le LCD toutes les 1 s
+      if (maintenant - dernierRefreshLCD >= DELAI_REFRESH_LCD) {
+        dernierRefreshLCD = maintenant;
+        unsigned long restant = (DELAI_AUTO_OUVERTURE - (maintenant - tempsFermeture)) / 1000;
+        String msg = "Ouvert dans " + String(restant) + "s  ";
+        lcdLigne(1, msg);
+
+        // Affichage série (tous les 5 s comme avant)
+        static unsigned long dernierAffichage = 0;
+        if (maintenant - dernierAffichage >= 5000) {
+          dernierAffichage = maintenant;
+          Serial.print("Porte fermée — réouverture dans ");
+          Serial.print(restant);
+          Serial.println(" s");
+        }
+      }
+    }
+  }
+
+  // ── 3. Extinction LED après 15s ─────────────────────────
+  if (ledAllumee && (maintenant - tempsAllumageLED >= DELAI_LED)) {
+    digitalWrite(PIN_LED, LOW);
+    ledAllumee = false;
+    Serial.println("LED éteinte (15s écoulées)");
+    // Retour à l'affichage normal si porte ouverte
+    if (!porteEstFermee) {
+      lcdLigne(0, "Cabine securite");
+      lcdLigne(1, "Porte ouverte");
+    }
+  }
+
+  // ── 4. Bouton ALERTE physique ────────────────────────────
+  bool etatAlerte = digitalRead(PIN_BTN_ALERTE);
+  if (etatAlerte == LOW && etatBtnAlerte_prec == HIGH) {
+    if (maintenant - dernierAppuiAlerte > DEBOUNCE_MS) {
+      dernierAppuiAlerte = maintenant;
+      envoyerAlerteGSM(maintenant);
+    }
+  }
+  etatBtnAlerte_prec = etatAlerte;
+
+  // ── 5. Bouton VERROU physique ────────────────────────────
+  bool etatVerrou = digitalRead(PIN_BTN_VERROU);
+  if (etatVerrou == LOW && etatBtnVerrou_prec == HIGH) {
+    if (maintenant - dernierAppuiVerrou > DEBOUNCE_MS) {
+      gererBoutonVerrou(maintenant);
+    }
+  }
+  etatBtnVerrou_prec = etatVerrou;
+}
+
+// ============================================================
+//  GESTION BOUTON VERROU
+// ============================================================
+void gererBoutonVerrou(unsigned long maintenant) {
+  if (maintenant - dernierAppuiVerrou > FENETRE_COMPTEUR) {
+    compteurVerrou = 0;
+  }
+  compteurVerrou++;
+  dernierAppuiVerrou = maintenant;
+
+  Serial.print("Bouton verrou : appui n° ");
+  Serial.print(compteurVerrou);
+  Serial.print(" / ");
+  Serial.println(NB_APPUIS_OUVERTURE);
+
+  if (compteurVerrou >= NB_APPUIS_OUVERTURE) {
+    compteurVerrou   = 0;
+    porteVerrouillee = false;
+    ouvrirPorte();
+    Serial.println(">>> 5 appuis → porte déverrouillée et ouverte !");
+
+  } else {
+    if (!porteVerrouillee) {
+      porteVerrouillee = true;
+      fermerPorte();
+      Serial.println(">>> Porte verrouillée définitivement.");
+
+    lcdLigne(0, "Porte verrouillee");
+    lcdLigne(1, "Complete");
+
+    } else {
+      int restant = NB_APPUIS_OUVERTURE - compteurVerrou;
+      Serial.print("    (encore ");
+      Serial.print(restant);
+      Serial.println(" appui(s) pour déverrouiller)");
+      // Mise à jour LCD avec le compteur de déverrouillage
+      lcdLigne(0, "Porte verrouillee");
+      String msg = "Code: " + String(compteurVerrou) + "/" + String(NB_APPUIS_OUVERTURE);
+      lcdLigne(1, msg);
+    }
+  }
+}
+
+// ============================================================
+//  FONCTIONS UTILITAIRES
+// ============================================================
+void fermerPorte() {
+  portServo.write(ANGLE_FERME);
+  porteEstFermee = true;
+  Serial.println("→ Servo : porte FERMÉE");
+  if (porteVerrouillee) {
+    lcdLigne(0, "Porte verrouillee");
+    lcdLigne(1, "Appuyer x5");
+  } else {
+    lcdLigne(0, "Presence detectee");
+    lcdLigne(1, "Porte fermee");
+  }
+}
+
+void ouvrirPorte() {
+  portServo.write(ANGLE_OUVERT);
+  porteEstFermee   = false;
+  porteVerrouillee = false;
+  Serial.println("→ Servo : porte OUVERTE");
+  lcdLigne(0, "Safety Cabinet");
+  lcdLigne(1, "Porte ouverte");
+}
+
+void envoyerAlerteGSM(unsigned long maintenant) {
+  // Allume la LED et enregistre l'heure
+  digitalWrite(PIN_LED, HIGH);
+  ledAllumee       = true;
+  tempsAllumageLED = maintenant;
+
+  // -- GSM REEL : décommenter quand le shield est branché --
+  // sim808.sendSMS(PHONE_NUMBER, MESSAGE);
+
+  // Simulation dans le moniteur série
+  Serial.println("------ SIMULATION SMS ------");
+  Serial.print  ("  Destinataire : ");
+  Serial.println(PHONE_NUMBER);
+  Serial.print  ("  Message      : ");
+  Serial.println(MESSAGE);
+  Serial.println("  [SMS envoyé avec succès]");
+  Serial.println("----------------------------");
+  Serial.println("LED allumée — extinction dans 15s");
+
+  // Affichage alerte sur LCD
+  lcdLigne(0, "*** ALERTE ***");
+  lcdLigne(1, "SMS envoye !");
+}
